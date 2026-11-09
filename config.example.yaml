@@ -1,0 +1,25 @@
+# Xray Agent 配置文件示例
+
+agent_id: "ag_hk_01"
+hostname: "line-hk-01"
+state_file: "./state.json"
+
+noder:
+  base_url: "https://noder.example.com"
+  token: "replace-with-your-x-agent-token"
+  sync_interval_sec: 15
+  timeout_sec: 10
+
+xray:
+  grpc_addr: "127.0.0.1:10085"
+  health_check_sec: 5
+
+traffic:
+  enabled: true
+  interval_sec: 60
+
+endpoints:
+  - endpoint_id: 123
+    inbound_tag: "in-443"
+  - endpoint_id: 124
+    inbound_tag: "in-8443"

@@ -1,0 +1,16 @@
+[Unit]
+Description=Xray Agent Daemon for Noder Data Plane
+After=network.target xray.service
+Wants=xray.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/lib/xray-agent
+ExecStart=/usr/local/bin/xray-agent -config /etc/xray-agent/config.yaml
+Restart=always
+RestartSec=5s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+# Binaries
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.test
+*.out
+
+# State & local config
+state.json
+state.json.tmp.*
+config.yaml
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
