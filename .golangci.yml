@@ -15,6 +15,3 @@ linters:
       excludes:
         - G104
         - G304
-issues:
-  exclude-dirs:
-    - bin
