@@ -163,7 +163,7 @@ func RoutingRuleSpecToState(spec *model.RoutingRuleSpec, appliedState, lastError
 		IP:           cloneStringSlice(spec.IP),
 		Port:         spec.Port,
 		Network:      spec.Network,
-		Protocol:    cloneStringSlice(spec.Protocol),
+		Protocol:     cloneStringSlice(spec.Protocol),
 		AppliedState: appliedState,
 		AppliedAt:    time.Now(),
 		LastError:    lastError,

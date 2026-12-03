@@ -20,7 +20,9 @@ import (
 )
 
 var (
-	version = "1.0.0"
+	version   = "1.0.0"
+	commit    = "dev"
+	buildTime = "unknown"
 )
 
 func main() {
@@ -30,7 +32,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("xray-agent version %s\n", version)
+		fmt.Printf("xray-agent version %s (commit %s, built %s)\n", version, commit, buildTime)
 		os.Exit(0)
 	}
 
@@ -58,6 +60,8 @@ func main() {
 
 	slog.Info("initializing xray agent",
 		slog.String("version", version),
+		slog.String("commit", commit),
+		slog.String("build_time", buildTime),
 		slog.String("hostname", cfg.Hostname),
 		slog.String("log_level", cfg.Log.Level),
 		slog.String("log_format", cfg.Log.Format),

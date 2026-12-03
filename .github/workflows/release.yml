@@ -2,11 +2,11 @@ name: Release
 
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*.*.*", "v*.*.*-*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v0.1.0)"
+        description: "Tag to release (e.g. v0.1.0 or v0.1.0-rc.1)"
         required: true
 
 permissions:
@@ -29,7 +29,7 @@ jobs:
           go-version: "1.26"
           cache: true
 
-      - name: Verify tag matches version
+      - name: Resolve tag (push)
         if: github.event_name == 'push'
         run: echo "TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
 
@@ -37,25 +37,44 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: echo "TAG=${{ inputs.tag }}" >> $GITHUB_ENV
 
+      - name: Set build metadata
+        run: |
+          TAG=${TAG:-dev}
+          COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+          BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          echo "COMMIT=$COMMIT" >> $GITHUB_ENV
+          echo "BUILD_TIME=$BUILD_TIME" >> $GITHUB_ENV
+          if [[ "$TAG" == *-* ]]; then
+            echo "IS_PRERELEASE=true" >> $GITHUB_ENV
+          else
+            echo "IS_PRERELEASE=false" >> $GITHUB_ENV
+          fi
+          echo "Resolved TAG=$TAG COMMIT=$COMMIT BUILD_TIME=$BUILD_TIME IS_PRERELEASE=$(grep IS_PRERELEASE $GITHUB_ENV | cut -d= -f2)"
+
       - name: Run tests (race)
         run: go test -race ./...
 
       - name: Build artifacts
         run: |
-          TAG=${TAG:-dev}
           mkdir -p dist
-          for GOOS in linux; do
-            for GOARCH in amd64 arm64; do
-              CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o dist/xray-agent-$GOOS-$GOARCH ./cmd/agent
-              (cd dist && sha256sum xray-agent-$GOOS-$GOARCH > xray-agent-$GOOS-$GOARCH.sha256)
-            done
+          LDFLAGS="-s -w -X main.version=$TAG -X main.commit=$COMMIT -X main.buildTime=$BUILD_TIME"
+          echo "LDFLAGS: $LDFLAGS"
+          for GOARCH in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -trimpath -ldflags "$LDFLAGS" -o dist/xray-agent-linux-$GOARCH ./cmd/agent
+            (cd dist && sha256sum xray-agent-linux-$GOARCH > xray-agent-linux-$GOARCH.sha256)
           done
           ls -lh dist/
+          cat dist/*.sha256
+          # verify version injection
+          ./dist/xray-agent-linux-amd64 -v || true
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (draft)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          draft: true
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
           generate_release_notes: true
           files: dist/*
           fail_on_unmatched_files: false
