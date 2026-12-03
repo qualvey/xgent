@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [public]
+  pull_request:
+    branches: [public]
+  workflow_dispatch:
+
+env:
+  GOWORK: "off"
+  GO_VERSION: "1.26"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: gofmt check
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt -l:"; echo "$out"; exit 1; fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: test with race
+        run: go test -race -v ./...
+
+      - name: build
+        run: make build
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          args: --timeout=5m
