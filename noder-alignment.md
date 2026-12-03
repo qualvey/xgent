@@ -248,15 +248,16 @@ Agent 定期（如 60s）读取 Xray `StatsService` 并上报流量。
 
 ---
 
-## 3. Noder 侧改动清单（待实现）
+## 3. Noder 侧改动清单（已实现，全套单元测试通过）
 
-| 模块 / 文件 | 改动内容 | 依赖与说明 |
+| 模块 / 文件 | 改动内容 | 状态与验证说明 |
 |---|---|---|
-| `internal/handler/agent_auth.go` | 新增 `AgentAuthMiddleware`，校验 `X-Agent-Token`，绑定 `AgentNode` 上下文 | Token 存储在 `agent_nodes` 表 |
-| `internal/handler/agent_sync.go` | 实现 `Heartbeat`、`GetDeployments`、`ReportDeployments`、`ReportTraffic` | 路由前缀 `/api/agent/v1` |
-| `internal/router/router.go` | 注册 Agent 路由族，暴露给线路机访问 | 必须走 HTTPS |
-| `internal/db/` | 1. 快照查询：多表联合查询生成 deployments 快照；<br>2. 增量查询：支持 `since_revision`；<br>3. Report 更新：带 revision CAS 比对与 conflict 返回；<br>4. Tombstone：revoked deployment 软删除保留 7 天 | 建议为 `(agent_node_id, endpoint_id, revision)` 建立联合索引 |
-| `internal/handler/service_subscription.go` | 移除硬编码 `grantReadiness.agent_online=false`，改为基于 `AgentNode.last_heartbeat_at > now - 90s` 动态计算 | 对齐 Mall 交付门禁 |
+| `internal/handler/agent_auth.go` | 新增 `AgentAuth` 中间件，校验 `X-Agent-Token`，通过 `agent_nodes` 表鉴权并注入 `AgentNode` 上下文；提供 `requireAgentEndpointAccess` 防越权校验 | **已实现**（测试用例：401 未授权、403 越权端点覆盖） |
+| `internal/handler/agent_sync.go` | 实现 `AgentHeartbeat`、`AgentGetDeployments`、`AgentReportDeployments`、`AgentReportTraffic` 核心逻辑 | **已实现**（路由前缀 `/api/agent/v1`） |
+| `cmd/server/main.go` | 注册 Agent 路由族 `handler.RegisterAgentRoutes(r)`，挂载至全局 Chi Router | **已实现**（上线必须走 HTTPS） |
+| `internal/db/db.go` & `domain.go` | 1. 扩容 `credential_deployments.revision` 字段及联合索引 `(agent_node_id, endpoint_id, revision)`；<br>2. 新增 `agent_traffic_reports` 去重表用于 24h 幂等；<br>3. `RevokeCredential`、`createDesiredDeployments` 写入单调递增毫秒级 revision | **已实现** |
+| `internal/handler/service_subscription.go` | 移除硬编码 `grantReadiness.agent_online=false`，改为基于 `isAgentOnlineForEndpoint` 动态计算（`last_heartbeat_at > now - 90s`） | **已实现**（对齐 Mall 交付门禁与心跳状态感知） |
+| `internal/handler/agent_sync_test.go` | 新增覆盖心跳、期望拉取、增量拉取、版本冲突回退、流量幂等上报的独立单元测试套件 | **已通过**（`go test -v -run "TestAgent" ./internal/handler` 全部 PASS） |
 
 ---
 
@@ -320,5 +321,6 @@ sequenceDiagram
 
 ---
 **对齐确认签署**：
-- Xray Agent 端：`已敲定（准备启动骨架开发）`
-- Noder 控制面端：`待对齐评审`
+- Xray Agent 端：`已完成核心引擎、客户端与 Store 实现（单测 PASS）`
+- Noder 控制面端：`已完成全部契约接口实现与单元测试验证（单测 PASS）`
+- 联调状态：`双端契约完全对齐，随时可启动实机端到端联调`

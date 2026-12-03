@@ -4,6 +4,11 @@ agent_id: "ag_hk_01"
 hostname: "line-hk-01"
 state_file: "./state.json"
 
+log:
+  level: "info"     # debug | info | warn | error
+  format: "text"    # text (控制台彩色高亮，推荐本地开发/交互) | json (生产机器收集)
+  color: true       # 启用终端 ANSI 彩色高亮输出
+
 noder:
   base_url: "https://noder.example.com"
   token: "replace-with-your-x-agent-token"
@@ -11,8 +16,9 @@ noder:
   timeout_sec: 10
 
 xray:
-  grpc_addr: "127.0.0.1:10085"
+  grpc_addr: "127.0.0.1:8900"
   health_check_sec: 5
+  audit_interval_sec: 10  # Xray 合规巡检周期秒数：核对 Xray 实际用户与上游期望，默认 10（钳制 5~300）
 
 traffic:
   enabled: true

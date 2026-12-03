@@ -1,6 +1,6 @@
 # Noder × Xray Agent 对接规范（spec）
 
-> 状态：Draft v1.1（基于 Noder `main@39eef44` 现状与生产实践修订）  
+> 状态：Draft v1.2（基于 Noder `main@39eef44` 修订，补充可观测性、结构化日志与安全脱敏规范）  
 > 角色：Noder = 控制面（权威状态/鉴权/计费生命周期）；Xray Agent = 线路机数据面执行器（对 Xray 用户做增删改查停并上报结果）。  
 > 适用：**landing / Xray 线路机**。**SOCKS5 为独立零 Agent 业务线**（GOST `auth-list` 热加载，见 Noder `service_socks5.go:GetGostNodeAuthList`），不在本规范范围内。
 
@@ -49,7 +49,7 @@ flowchart LR
    - `EndpointAgentBinding(endpoint_id, agent_node_id, status='active')`。默认 **1 endpoint : 1 active agent**；多绑仅用于明确 HA 语义并由 Noder 校验。
 2. **认证**：`X-Agent-Token: <token>`（**仅 HTTPS**；隧道内网亦须认证）。Noder 校验归属 `AgentNode`；失败 `401 {"code":401,"message":"invalid agent token"}`。**不得**复用 `X-Service-Token`/`X-Admin-Token`。
 3. **授权**：Agent 仅可访问其绑定 endpoint 的 deployment/凭证快照；越权 `403`。
-4. **最小暴露与脱敏**：仅下发必要凭证字段（§5.2）；Agent 本地状态文件限 `0600` 权限；日志/错误**严格脱敏**（password/uuid/token 严禁全量输出）。
+4. **最小暴露与脱敏**：仅下发必要凭证字段（§5.2）；Agent 本地状态文件限 `0600` 权限；日志/错误**严格脱敏**（password/uuid/token 严禁全量输出，详见 §9 脱敏与安全规范）。
 5. **运行托管**：systemd/容器托管、自动重启；具备本地 Xray 进程守护与状态感知通道（优先 **gRPC `HandlerService` AlterInbound Add/Remove User**）；上报 `agent_version/xray_version/capabilities`。
 6. **重试**：HTTP 5–10s 超时；Noder 5xx/网络错误仅重试，不篡改本地已确认 applied 状态。
 
@@ -266,10 +266,123 @@ Agent 本地通过 `exit_route_tag` 探测落地连通性（`generate_204` HTTP 
    - 遇到非法 scheme、不支持的加密套件等不可恢复错误，置 `applied_state=failed`，记录脱敏 `last_error` 并上报 Noder，同时退避重试，严禁阻塞其他正常凭证。
 5. **本地持久化缓存**：
    - Agent 建议将当前生效的凭证集合与 applied revision 持久化至本地文件（如 `/var/lib/xray-agent/state.json`，权限 0600），以便 Agent 自身重启后无需等待 Noder 即可恢复本地对账基准。
+6. **Xray 侧合规巡检（Audit）**：
+   - Agent 必须周期（`xray.audit_interval_sec`，默认 10s，钳制 5~300s）通过 `HandlerService.GetInboundUsers` 拉取各 inbound 实际用户，与本地期望（`applied_state=active`）逐字段比对（scheme/uuid/password/flow/cipher；SS 空 cipher 与默认 `CHACHA20_POLY1305` 等价）。
+   - 异常分类：`missing`（应存在而缺失）、`extra`（不应存在而残留/未知）、`mismatch`（同 email 凭据字段不一致）。仅处理 `c_` 前缀的 Agent 管理用户，非 `c_` 静态用户一律忽略不碰。
+   - 自愈：`missing/mismatch` 重建（`mismatch` 强制删后增），`extra` 移除；自愈成功按原语义经 `deployments/report` 确认，自愈失败置 `applied_state=failed` 并携带脱敏错误**主动上报** Noder。
+   - 风暴抑制：异常指纹（kind|tag|email|detail 排序拼接）与上轮一致时不再重复上报；`failed` 用户跳过巡检（归同步重试路径）。
 
-## 9. Noder 侧实现清单（对接落地）
+## 9. 可观测性与日志规范（Agent 监控与排障硬性标准）
 
-1. `internal/handler/agent_auth.go`：`X-Agent-Token` → `AgentNode` 鉴权、授权及上下文注入。
+为了满足企业级高可用数据面运维、敏感数据合规合规审计以及故障秒级定位要求，Agent 必须遵循以下可观测性与日志规范。
+> 日志使用
+### 9.1 结构化日志规范（Structured Logging）
+  │ 以`github.com/qualvey/pkg v0.1.0`的logger包为唯一标准
+1. **输出目标与编码**：
+   - 生产环境统一输出至 `stdout`/`stderr`，由宿主机进程管理器（systemd journald、Docker logging driver 等）统一接管并轮转。
+   - 默认采用标准 **JSON Lines 编码**，便于 Vector / Promtail / Fluentbit / ELK 原生收集解析；开发或本地交互环境可通过配置切换为可读的 `text` 格式，并支持通过 `color: true` 开启 ANSI 彩色分级高亮（DEBUG: 紫色, INFO: 绿色, WARN: 黄色, ERROR: 红色, AgentID: 青色, Error字段: 红色），便于终端肉眼高效排障。
+2. **日志级别与语义划分**：
+   - `DEBUG`：高频周期性心跳探测细节、单个 HTTP/gRPC 请求原始 payload 概况、Xray stats 原始字段比对。严禁在生产环境默认常开。
+   - `INFO`：关键生命周期事件（进程启动/安全停机）、Xray 连接建立与重连恢复、批量部署同步收敛结果（变更数量、总耗时）、全量快照比对触发与完成。
+   - `WARN`：单次心跳失败（自动重试中）、网络请求超时重试、上游返回非致命冲突（如 `stale_revision`）、Xray 状态轻度抖动。
+   - `ERROR`：不可自愈的业务异常（如非法协议 scheme、State 本地文件持久化失败）、Xray 原语操作确权失败、Noder 鉴权彻底拒绝（401/403）。
+   - **禁止事项**：业务处理协程中**严禁调用 `log.Fatalf` 或 `os.Exit`**，所有异常必须作为 `error` 向上冒泡并优雅处理，仅 `main` 启动初期缺少必要配置或权限时允许 fatal 退出。
+3. **标准字段 Schema 定义**：
+   每条 JSON 日志顶层必须包含以下标准基础字段：
+   | 字段 | 类型 | 说明 | 示例 |
+   |---|---|---|---|
+   | `time` | string (RFC3339Nano) | UTC 纳秒级发生时间戳 | `"2026-11-10T03:40:00.123456789Z"` |
+   | `level` | string | `DEBUG` / `INFO` / `WARN` / `ERROR` | `"INFO"` |
+   | `msg` | string | 简明动作描述（小写或动宾短语） | `"synced deployments successfully"` |
+   | `agent_id` | string | Agent 节点全局唯一标识 | `"ag_hk_01"` |
+
+   **业务上下文字段（按需携带，禁止零散散落于 msg 文本中）**：
+   | 字段 | 类型 | 适用场景 | 示例 |
+   |---|---|---|---|
+   | `endpoint_id` | int64 | 端点相关操作 | `123` |
+   | `inbound_tag` | string | Xray 入站关联 | `"in-443"` |
+   | `credential_id` | string | 凭据生命周期跟踪 | `"cred_98765"` |
+   | `email` | string | 用户键标识（**必须脱敏**） | `"user***@example.com"` |
+   | `revision` | string | 版本同步与冲突定位 | `"1710000000100"` |
+   | `op` | string | 操作原语类型 | `"upsert"`, `"remove"`, `"heartbeat"`, `"sync"`, `"traffic"` |
+   | `duration_ms` | float64 | 请求或批处理耗时毫秒数 | `24.5` |
+   | `request_id` | string | HTTP 端到端追踪 ID | `"550e8400-e29b-41d4-a716-446655440000"` |
+   | `error` | string | 错误信息（**必须经过凭证脱敏清洗**） | `"connection refused"` |
+
+### 9.2 数据脱敏与合规安全（Redaction & Security）
+
+Agent 在线路机上直接接触用户凭证，必须从源头切断凭证泄露途径：
+
+1. **绝对黑名单（严禁任何形式打入日志或对外输出）**：
+   - 严禁打印完整的 `uuid`（VLESS/VMess）、`password`（Trojan/SS）、`token`（X-Agent-Token）、`private_key`。
+2. **脱敏规则基准**：
+   - **Email / 用户名**：保留前 3 个字符与 `@domain` 后缀，中间一律用 `***` 遮蔽（如 `abc12345@exit.com` -> `abc***@exit.com`；若前缀长度 $\le 3$，则全部打码为 `***@exit.com`）。
+   - **错误字符串清洗（Error Masking）**：底层依赖库（gRPC client、HTTP client、JSON 反序列化）产生的错误文本可能直接包含敏感报文，记录前**必须经过正则表达式清洗过滤**，将其中的 UUID、密钥或 Token 串替换为 `********`。
+   - **上游原始报文防护**：调用 Noder API 若遇到非 JSON 响应（如反代 502/504 HTML 或网关纯文本报错），截断记录不超过 256 字符，并过滤 Authorization / Cookie 等报头。
+
+### 9.3 指标度量体系（Metrics Spec - Prometheus）
+
+Agent 应内置轻量级 HTTP 服务（默认监听内部回环地址 `127.0.0.1:9199/metrics`），基于标准 Prometheus 格式暴露运行状态度量，支持主流监控系统（Prometheus、Grafana Agent、Datadog 等）拉取。
+
+```mermaid
+flowchart LR
+    Prometheus[Prometheus / Node Exporter] -->|GET /metrics| Agent[Xray Agent :9199]
+    Agent -->|QueryStats| Xray[Xray Core]
+    Agent -->|State Cache| LocalStore[(state.json)]
+```
+
+#### 核心指标字典
+
+| 指标名称 | 类型 | 标签 (Labels) | 说明 |
+|---|---|---|---|
+| `xray_agent_sync_total` | Counter | `endpoint_id`, `type="incremental\|full"`, `status="success\|error"` | 期望部署拉取与同步总轮次 |
+| `xray_agent_sync_duration_seconds` | Histogram | `endpoint_id`, `type="incremental\|full"` | 单次同步周期端到端耗时分布（桶：0.05, 0.1, 0.25, 0.5, 1, 2.5, 5s） |
+| `xray_agent_reconcile_operations_total` | Counter | `endpoint_id`, `op="upsert\|remove\|noop"`, `status="success\|error"` | 对 Xray 底层执行的实际变更操作次数 |
+| `xray_agent_users_current` | Gauge | `endpoint_id`, `state="active\|disabled\|failed"` | Agent 本地内存/缓存维护的当前用户总数 |
+| `xray_agent_xray_up` | Gauge | `inbound_tag` | 与 Xray gRPC 的连通与健康状态（1: 正常, 0: 异常断连） |
+| `xray_agent_reconnect_total` | Counter | - | Xray 故障或重启后触发自愈重建的总次数 |
+| `xray_agent_traffic_reported_bytes_total`| Counter | `endpoint_id`, `direction="uplink\|downlink"` | Agent 成功向 Noder 批量上报并确认计费的流量累计字节数 |
+| `xray_agent_heartbeat_errors_total` | Counter | - | 心跳上报失败累计次数 |
+
+### 9.4 健康检查与自省接口（Health Probes）
+
+在同一个轻量诊断服务端口（如 `127.0.0.1:9199`）暴露标准就绪与存活探针：
+
+1. **存活探针（Liveness Probe）**：`GET /healthz`
+   - **语义**：Agent 主进程与事件循环处于存活状态。
+   - **返回**：`200 OK`，Body: `{"status":"ok"}`。
+2. **就绪探针（Readiness Probe）**：`GET /readyz`
+   - **语义**：Agent 已经完成首次 State 加载，且与 Xray gRPC 保持连通，能够执行流量分发与用户变更。
+   - **健康状态码**：
+     - 全部正常：`200 OK`
+     - Xray 掉线或同步未就绪：`503 Service Unavailable`
+   - **响应报文格式**：
+     ```json
+     {
+       "ready": false,
+       "state_file_loaded": true,
+       "xray_connected": false,
+       "last_successful_sync_age_sec": 14,
+       "active_users_count": 128
+     }
+     ```
+3. **宿主机 systemd 保活联动**：
+   - 生产环境中服务 Unit 支持 `Type=notify`，配合 `WatchdogSec=15s`。Agent 在各主要循环运行正常时向 systemd 发送 `sd_notify("WATCHDOG=1")`，死锁或卡死时由宿主机强制拉起恢复。
+
+### 9.5 跨端链路追踪与关联（Correlation & Tracing）
+
+1. **全链路 Request ID 注入**：
+   - Agent 向 Noder 发起的所有 HTTP 请求（Heartbeat、Deployments、Report、Traffic），请求头必须携带标准 `X-Request-ID: <UUIDv4>`。
+   - 该 `request_id` 必须同步记录到当次请求的本地日志中。
+   - Noder 控制面收到请求后，在 access log 及返回的错误响应外壳中一并携带该 `request_id`，实现双向秒级检索。
+2. **分布式追踪预留**：
+   - 支持上游通过 HTTP 报头注入 W3C Trace Context（`traceparent`）。Agent 在做跨系统转发时透传该头。
+
+---
+
+## 10. Noder 侧实现清单（对接落地）
+
+1. `internal/handler/agent_auth.go`：`X-Agent-Token` → `AgentNode` 鉴权、授权及上下文注入；透传并响应 `X-Request-ID`。
 2. `internal/handler/agent_sync.go`：
    - `heartbeat`（更新心跳与在线状态）；
    - `deployments`（支持 `since_revision` 增量与分页，组装带 `inbound_tag` 的快照）；
@@ -280,7 +393,7 @@ Agent 本地通过 `exit_route_tag` 探测落地连通性（`generate_204` HTTP 
 4. `internal/handler/service_subscription.go`：`grantReadiness.agent_online` 对齐真实心跳窗口（90s）。
 5. 测试：鉴权/越权/幂等 report/revision 冲突/快照组装；`go test ./...`。
 
-## 10. 联调验收（最小闭环）
+## 11. 联调验收（最小闭环）
 
 1. `activate(pending)` → 客户端不可用；`release` → `desired=active`，Agent Upsert，`applied=active`，订阅可用。
 2. `revoke` → `desired=revoked`，Agent 执行 `RemoveUser`，`applied=revoked`。
@@ -289,8 +402,18 @@ Agent 本地通过 `exit_route_tag` 探测落地连通性（`generate_204` HTTP 
 5. **增量与幂等测试**：重复上报相同 report 不产生副作用；过期 revision 返回 `stale_revision` conflict；流量重试上报不重复计费。
 6. **网络中断测试**：断网期间保持现有通行能力；恢复后按最新快照全量对齐收敛。
 7. 越权 token / 错绑 endpoint → `401/403`，无凭据泄露。
+8. **结构化日志与脱敏验收**：
+   - 日志输出符合 JSON Lines 格式，包含规范定义的公共字段（`agent_id`, `level`, `time`, `msg` 等）。
+   - 验证日志及本地持久化文件中无任何明文 `password`, `uuid`, `token` 输出；Email 按照规则正确打码；错误堆栈中的敏感凭据被成功抹除。
+9. **可观测性端点与指标验收**：
+   - `curl -s http://127.0.0.1:9199/healthz` 响应 `200 {"status":"ok"}`。
+   - `curl -s http://127.0.0.1:9199/readyz` 在 Xray 正常时返回 `200`，手动关闭 Xray 后立即变为 `503`。
+   - `curl -s http://127.0.0.1:9199/metrics` 输出包含 `xray_agent_users_current`、`xray_agent_xray_up`、`xray_agent_sync_duration_seconds` 等标准指标。
+10. **全链路 Request ID 联调**：
+    - 验证 Agent 发起的请求头均包含 `X-Request-ID`，并在出现错误或冲突时能通过该 ID 在 Agent 日志与 Noder 日志中快速对齐串联。
 
 ---
 **版本记录**：
 - v1 Draft：初始模型与 Mall v3.5 对接规范。
 - v1.1 Revision：补充 Xray 内存易失性自愈要求、Xray 无 Update 原语下的 Upsert 行为准则、`inbound_tag` 闭环、增量同步与全量快照防护、流量上报 `report_id` 幂等及 conflict 响应定义。
+- v1.2 Revision：落许可观测性与日志规范（§9），制定结构化日志 Schema、日志分级准则、凭证与堆栈安全脱敏规范、Prometheus 核心指标字典、`/healthz` 与 `/readyz` 探针契约及端到端 `X-Request-ID` 链路关联规范。

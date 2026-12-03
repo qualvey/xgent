@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -56,6 +57,40 @@ endpoints:
 	}
 	if len(cfg.Endpoints) != 1 || cfg.Endpoints[0].InboundTag != "tag-101" {
 		t.Errorf("endpoints parsing failed: %+v", cfg.Endpoints)
+	}
+}
+
+func TestLoadConfigAuditDefaults(t *testing.T) {
+	load := func(body string) *Config {
+		t.Helper()
+		tmpFile, err := os.CreateTemp("", "agent-audit-*.yaml")
+		if err != nil {
+			t.Fatalf("failed to create temp file: %v", err)
+		}
+		defer os.Remove(tmpFile.Name())
+		_, _ = tmpFile.WriteString(body)
+		_ = tmpFile.Close()
+		cfg, err := LoadConfig(tmpFile.Name())
+		if err != nil {
+			t.Fatalf("LoadConfig failed: %v", err)
+		}
+		return cfg
+	}
+
+	base := "noder:\n  base_url: \"https://initial.com\"\n  token: \"initial-token\"\n"
+	if cfg := load(base + "xray:\n  grpc_addr: \"127.0.0.1:10085\"\n"); cfg.Xray.AuditIntervalSec != 10 {
+		t.Errorf("expected default audit_interval_sec 10, got %d", cfg.Xray.AuditIntervalSec)
+	} else if cfg.AuditInterval() != 10*time.Second {
+		t.Errorf("expected AuditInterval 10s, got %v", cfg.AuditInterval())
+	}
+	if cfg := load(base + "xray:\n  audit_interval_sec: 1\n"); cfg.Xray.AuditIntervalSec != 5 {
+		t.Errorf("expected clamp to 5, got %d", cfg.Xray.AuditIntervalSec)
+	}
+	if cfg := load(base + "xray:\n  audit_interval_sec: 1000\n"); cfg.Xray.AuditIntervalSec != 300 {
+		t.Errorf("expected clamp to 300, got %d", cfg.Xray.AuditIntervalSec)
+	}
+	if cfg := load(base + "xray:\n  audit_interval_sec: 30\n"); cfg.AuditInterval() != 30*time.Second {
+		t.Errorf("expected AuditInterval 30s, got %v", cfg.AuditInterval())
 	}
 }
 

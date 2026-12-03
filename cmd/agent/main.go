@@ -2,9 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +13,8 @@ import (
 
 	"xray-agent/config"
 	"xray-agent/internal/client"
+	"xray-agent/internal/logger"
+	"xray-agent/internal/model"
 	agentSync "xray-agent/internal/sync"
 	"xray-agent/internal/xray"
 )
@@ -23,6 +26,7 @@ var (
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to configuration file")
 	showVersion := flag.Bool("v", false, "Show version")
+	queryUsers := flag.Bool("q", false, "Query Xray user info from RPC for configured endpoints")
 	flag.Parse()
 
 	if *showVersion {
@@ -30,16 +34,39 @@ func main() {
 		os.Exit(0)
 	}
 
-	log.Printf("[INFO] Initializing Xray Agent v%s...", version)
+	if *queryUsers {
+		cfg, err := config.ReadConfig(*configPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to load configuration from %s: %v\n", *configPath, err)
+			os.Exit(1)
+		}
+		if err := runQueryUsers(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "query failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, err := config.LoadConfig(*configPath)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to load configuration: %v", err)
+		fmt.Fprintf(os.Stderr, "failed to load configuration from %s: %v\n", *configPath, err)
+		os.Exit(1)
 	}
+
+	// Initialize structured logger per spec §9.1
+	logger.InitLogger(cfg.AgentID, cfg.Log)
+
+	slog.Info("initializing xray agent",
+		slog.String("version", version),
+		slog.String("hostname", cfg.Hostname),
+		slog.String("log_level", cfg.Log.Level),
+		slog.String("log_format", cfg.Log.Format),
+	)
 
 	store, err := agentSync.NewStore(cfg.StateFile)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to initialize state store: %v", err)
+		slog.Error("failed to initialize state store", slog.String("state_file", cfg.StateFile), slog.Any("error", err))
+		os.Exit(1)
 	}
 
 	noderClient := client.NewNoderClient(cfg)
@@ -51,29 +78,97 @@ func main() {
 	// Initial Xray connection attempt
 	initCtx, initCancel := context.WithTimeout(ctx, 3*time.Second)
 	if err := xrayMgr.Connect(initCtx); err != nil {
-		log.Printf("[WARN] Initial connect to Xray gRPC failed: %v (will retry in background)", err)
+		slog.Warn("initial connect to xray grpc failed, will retry in background",
+			slog.String("grpc_addr", cfg.Xray.GrpcAddr),
+			slog.Any("error", err),
+		)
 	} else {
-		log.Printf("[INFO] Connected to Xray gRPC at %s", cfg.Xray.GrpcAddr)
+		slog.Info("connected to xray grpc", slog.String("grpc_addr", cfg.Xray.GrpcAddr))
 	}
 	initCancel()
 
+	// Initialize sync engine (which registers OnReconnect handler)
+	engine := agentSync.NewEngine(cfg, noderClient, xrayMgr, store)
+
 	// Start Xray connection & crash watcher (§8.1)
 	go xrayMgr.StartHealthWatcher(ctx)
-
-	// Initialize and run sync engine
-	engine := agentSync.NewEngine(cfg, noderClient, xrayMgr, store)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
 		sig := <-sigChan
-		log.Printf("[INFO] Received signal %v, shutting down...", sig)
+		slog.Info("received signal, shutting down gracefully", slog.String("signal", sig.String()))
 		cancel()
 	}()
 
 	engine.Start(ctx)
 
 	_ = xrayMgr.Close()
-	log.Println("[INFO] Xray Agent cleanly stopped.")
+	slog.Info("xray agent cleanly stopped")
+}
+
+type queryInboundUsers struct {
+	InboundTag string               `json:"inbound_tag"`
+	Users      []model.XrayUserInfo `json:"users"`
+}
+
+func runQueryUsers(cfg *config.Config) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	xrayMgr := xray.NewManager(cfg.Xray.GrpcAddr, cfg.Xray.HealthCheckSec)
+	if err := xrayMgr.Connect(ctx); err != nil {
+		return fmt.Errorf("connect xray grpc %s: %w", cfg.Xray.GrpcAddr, err)
+	}
+	defer func() { _ = xrayMgr.Close() }()
+
+	tags := make([]string, 0, len(cfg.Endpoints))
+	seen := make(map[string]struct{}, len(cfg.Endpoints))
+	for _, ep := range cfg.Endpoints {
+		if ep.InboundTag == "" {
+			continue
+		}
+		if _, ok := seen[ep.InboundTag]; ok {
+			continue
+		}
+		seen[ep.InboundTag] = struct{}{}
+		tags = append(tags, ep.InboundTag)
+	}
+
+	if len(tags) == 0 {
+		inbounds, err := xrayMgr.ListInbounds(ctx)
+		if err != nil {
+			return fmt.Errorf("list inbounds: %w", err)
+		}
+		for _, ib := range inbounds {
+			if ib.Tag == "" {
+				continue
+			}
+			if _, ok := seen[ib.Tag]; ok {
+				continue
+			}
+			seen[ib.Tag] = struct{}{}
+			tags = append(tags, ib.Tag)
+		}
+	}
+
+	results := make([]queryInboundUsers, 0, len(tags))
+	for _, tag := range tags {
+		users, err := xrayMgr.ListInboundUsers(ctx, tag)
+		if err != nil {
+			return fmt.Errorf("list users for inbound %s: %w", tag, err)
+		}
+		if users == nil {
+			users = []model.XrayUserInfo{}
+		}
+		results = append(results, queryInboundUsers{
+			InboundTag: tag,
+			Users:      users,
+		})
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(results)
 }

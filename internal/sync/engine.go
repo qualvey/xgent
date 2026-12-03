@@ -2,77 +2,148 @@ package sync
 
 import (
 	"context"
-	"fmt"
-	"log"
-	"strings"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/google/uuid"
 
 	"xray-agent/config"
 	"xray-agent/internal/client"
 	"xray-agent/internal/model"
 )
 
-type XrayOperator interface {
-	IsHealthy() bool
-	AddUser(ctx context.Context, inboundTag string, u *LocalUserState) error
-	RemoveUser(ctx context.Context, inboundTag string, email string) error
-	UpsertUser(ctx context.Context, inboundTag string, u *LocalUserState, forceRecreate bool) error
-	QueryTraffic(ctx context.Context, pattern string, reset bool) (map[string]int64, error)
-	RegisterOnReconnect(cb func())
-}
-
+// Engine is the central coordinator managing lifecycle, scheduling, and sub-reconcilers.
 type Engine struct {
 	cfg         *config.Config
 	noderClient *client.NoderClient
 	xrayMgr     XrayOperator
-	store       *Store
+	store       StateStore
 
-	syncInterval time.Duration
-	mu           sync.Mutex
-	endpointMap  map[int64]string // endpoint_id -> inbound_tag
+	userReconciler *UserReconciler
+	nodeReconciler *NodeReconciler
+	trafficWorker  *TrafficWorker
+	auditWorker    *AuditWorker
+
+	syncInterval      time.Duration
+	stateSyncInterval time.Duration
+	auditInterval     time.Duration
+	mu                sync.Mutex // protects syncInterval dynamic adjustment
+	syncMu            sync.Mutex // single-flight for doSync
+	stateSyncMu       sync.Mutex // single-flight for doStateSync
+	auditMu           sync.Mutex // single-flight for doAudit (separate to avoid starvation with sync)
+	reapplyMu         sync.Mutex
+	endpointMap       map[int64]string // endpoint_id -> inbound_tag
+
+	loopStarted atomic.Bool
+
+	retrySleep func(ctx context.Context, d time.Duration) bool
 }
 
-func NewEngine(cfg *config.Config, noderClient *client.NoderClient, xrayMgr XrayOperator, store *Store) *Engine {
-	epMap := make(map[int64]string)
+// NewEngine constructs and wires the Engine coordinator and its sub-components.
+func NewEngine(cfg *config.Config, noderClient *client.NoderClient, xrayMgr XrayOperator, store StateStore) *Engine {
+	epMap := make(map[int64]string, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
 		epMap[ep.EndpointID] = ep.InboundTag
 	}
 
 	e := &Engine{
-		cfg:          cfg,
-		noderClient:  noderClient,
-		xrayMgr:      xrayMgr,
-		store:        store,
-		syncInterval: cfg.SyncInterval(),
-		endpointMap:  epMap,
+		cfg:               cfg,
+		noderClient:       noderClient,
+		xrayMgr:           xrayMgr,
+		store:             store,
+		syncInterval:      cfg.SyncInterval(),
+		stateSyncInterval: 30 * time.Second,
+		auditInterval:     cfg.AuditInterval(),
+		endpointMap:       epMap,
+		retrySleep:        sleepWithContext,
 	}
 
-	// Register auto-reapply on Xray recovery (§8.1)
+	sleeper := func(ctx context.Context, d time.Duration) bool {
+		if e.retrySleep != nil {
+			return e.retrySleep(ctx, d)
+		}
+		return sleepWithContext(ctx, d)
+	}
+
+	e.userReconciler = NewUserReconciler(cfg, noderClient, xrayMgr, store, epMap, sleeper)
+	e.nodeReconciler = NewNodeReconciler(cfg, noderClient, xrayMgr, xrayMgr, xrayMgr, store)
+	e.trafficWorker = NewTrafficWorker(cfg, noderClient, xrayMgr, store)
+
+	onUserReport := func(ctx context.Context, items []model.DeploymentReportItem) bool {
+		return e.userReconciler.reportChanges(ctx, items)
+	}
+	onTriggerRefetch := func(ctx context.Context) {
+		e.doSyncLocked(ctx, true)
+	}
+	e.auditWorker = NewAuditWorker(cfg, noderClient, xrayMgr, store, epMap, onUserReport, onTriggerRefetch, sleeper)
+
+	// Xray crash & reconnect self-healing (§8.1)
 	xrayMgr.RegisterOnReconnect(func() {
-		log.Println("[INFO] Xray connection recovered! Starting automatic re-apply of all active users...")
-		e.ReapplyAllActiveUsers()
+		slog.Info("Xray connection recovered! Starting automatic re-apply across all 4 dimensions...")
+		e.ReapplyAll()
 	})
 
 	return e
 }
 
-// Start launches the background heartbeat, sync, and optional traffic loops
+func (e *Engine) updateSyncInterval(sec int, source string) {
+	if sec <= 0 {
+		return
+	}
+	if sec < 5 {
+		sec = 5
+	}
+	if sec > 300 {
+		sec = 300
+	}
+	e.mu.Lock()
+	old := e.syncInterval
+	e.syncInterval = time.Duration(sec) * time.Second
+	e.mu.Unlock()
+	if old != e.syncInterval {
+		slog.Info("sync interval updated",
+			slog.String("source", source),
+			slog.Int("old_sec", int(old.Seconds())),
+			slog.Int("new_sec", sec),
+		)
+	}
+}
+
+func (e *Engine) currentSyncInterval() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.syncInterval
+}
+
+// Start launches background heartbeat, sync, state-sync, audit, and traffic loops.
+// It blocks until ctx is canceled, then cleanly drains all background workers,
+// performs a final traffic flush (if enabled), saves state, and returns.
 func (e *Engine) Start(ctx context.Context) {
-	log.Println("[INFO] Starting Xray Agent sync engine...")
+	if !e.loopStarted.CompareAndSwap(false, true) {
+		slog.Warn("sync engine already started, skipping duplicate Start")
+		return
+	}
+	defer e.loopStarted.Store(false)
+	slog.Info("starting xray agent sync engine", slog.Duration("sync_interval", e.currentSyncInterval()))
 
-	// 1. Initial Heartbeat & Re-apply active users from disk if any
+	// 1. Initial Heartbeat & Re-apply state across all dimensions from disk
 	e.sendHeartbeat(ctx)
-	e.ReapplyAllActiveUsers()
+	e.ReapplyAll()
 
-	// 2. Initial Full Reconcile
+	// 2. Fetch NodeConfig (Inbound/Outbound/Routing) if available
+	e.fetchAndApplyNodeConfig(ctx)
+
+	// 3. Initial Full Reconcile & Audit
 	e.doSync(ctx, true)
+	e.doAudit(ctx)
 
-	// 3. Heartbeat ticker
+	var wg sync.WaitGroup
+
+	// Heartbeat loop: fixed 15s
+	wg.Add(1)
 	go func() {
-		ticker := time.NewTicker(e.syncInterval)
+		defer wg.Done()
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -84,54 +155,142 @@ func (e *Engine) Start(ctx context.Context) {
 		}
 	}()
 
-	// 4. Deployments Sync loop
+	// Deployments incremental sync loop (dynamic interval)
+	wg.Add(1)
 	go func() {
-		ticker := time.NewTicker(e.syncInterval)
+		defer wg.Done()
+		for {
+			interval := e.currentSyncInterval()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(interval):
+				e.doSync(ctx, false)
+			}
+		}
+	}()
+
+	// Periodic StateSync: 30s ± 5s jitter
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			wait := jitterDuration(e.stateSyncInterval, 5*time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+				e.doStateSync(ctx)
+			}
+		}
+	}()
+
+	// Optional Traffic report loop
+	if e.cfg.Traffic.Enabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.trafficWorker.Start(ctx)
+		}()
+	}
+
+	// Compliance audit loop
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(e.auditInterval)
 		defer ticker.Stop()
-
-		fullSyncCounter := 0
-
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				fullSyncCounter++
-				// Every 200 cycles (~50 min), perform a full snapshot reconcile to guarantee zero drift
-				isFullSync := fullSyncCounter%200 == 0
-				e.doSync(ctx, isFullSync)
+				e.doAudit(ctx)
 			}
 		}
 	}()
 
-	// 5. Optional P1 Traffic report loop
+	<-ctx.Done()
+	slog.Info("shutdown signal received, waiting for background workers to drain")
+
+	// Wait for background loops to exit
+	wg.Wait()
+
+	// Graceful drain window (§4.1): final traffic report if enabled
 	if e.cfg.Traffic.Enabled {
-		go e.startTrafficLoop(ctx)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		e.trafficWorker.CollectAndReport(drainCtx)
+		drainCancel()
 	}
 
-	<-ctx.Done()
-	log.Println("[INFO] Sync engine stopping, saving state...")
+	slog.Info("sync engine stopping, saving state")
 	_ = e.store.Save()
 }
 
-func (e *Engine) sendHeartbeat(ctx context.Context) {
-	var eps []model.HeartbeatEndpoint
-	xrayHealthy := e.xrayMgr.IsHealthy()
+// xrayProber is implemented by the real Xray manager (Probe does a live
+// HandlerService/StatsService round-trip). Mocks in tests only implement
+// HealthChecker, in which case we fall back to IsHealthy().
+type xrayProber interface {
+	Probe(ctx context.Context) error
+}
 
+// probeXrayRunning 调一次本地 xray api / 进程探活：成功即 true，失败即 false。
+// IsHealthy() 为 false 时直接返回 false，避免在已断连时再发 RPC；
+// IsHealthy() 为 true 且底层支持 Probe 时，再做一次实时 API 探活确认。
+func (e *Engine) probeXrayRunning(ctx context.Context) bool {
+	if e.xrayMgr == nil {
+		return false
+	}
+	if !e.xrayMgr.IsHealthy() {
+		return false
+	}
+	prober, ok := e.xrayMgr.(xrayProber)
+	if !ok {
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := prober.Probe(probeCtx); err != nil {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) sendHeartbeat(ctx context.Context) {
+	xrayRunning := e.probeXrayRunning(ctx)
+
+	var eps []model.HeartbeatEndpoint
+	xrayHealthy := xrayRunning
+
+	seenEPs := make(map[string]bool, len(e.endpointMap))
 	for epID, tag := range e.endpointMap {
 		eps = append(eps, model.HeartbeatEndpoint{
 			EndpointID: epID,
 			InboundTag: tag,
 			Ready:      xrayHealthy,
 		})
+		seenEPs[tag] = true
+	}
+
+	for _, ib := range e.store.GetAllInbounds() {
+		if ib.AppliedState == "active" && !seenEPs[ib.Tag] {
+			eps = append(eps, model.HeartbeatEndpoint{
+				EndpointID: 0,
+				InboundTag: ib.Tag,
+				Ready:      xrayHealthy,
+			})
+			seenEPs[ib.Tag] = true
+		}
 	}
 
 	req := &model.HeartbeatRequest{
 		AgentVersion: "1.0.0",
 		XrayVersion:  "26.10.x",
 		Hostname:     e.cfg.Hostname,
-		Capabilities: []string{"xray.vless", "xray.vmess", "xray.trojan", "xray.shadowsocks", "traffic", "probe"},
+		Capabilities: []string{"xray.vless", "xray.vmess", "xray.trojan", "xray.shadowsocks", "traffic", "probe", "multidim.audit"},
 		Endpoints:    eps,
+		XrayRunning:  xrayRunning,
+		XrayStatus:   model.XrayStatusString(xrayRunning),
 	}
 
 	ctxTimeout, cancel := context.WithTimeout(ctx, e.cfg.HTTPTimeout())
@@ -139,347 +298,164 @@ func (e *Engine) sendHeartbeat(ctx context.Context) {
 
 	data, err := e.noderClient.Heartbeat(ctxTimeout, req)
 	if err != nil {
-		log.Printf("[WARN] Heartbeat failed: %v", err)
+		if client.IsUnauthorized(err) {
+			slog.Error("heartbeat unauthorized (401), check X-Agent-Token", slog.Any("error", err))
+		} else {
+			slog.Warn("heartbeat failed", slog.Any("error", err))
+		}
 		return
 	}
 
-	// Update sync interval dynamically if returned
-	if data.SyncIntervalSec > 0 && data.SyncIntervalSec != int(e.syncInterval.Seconds()) {
-		e.mu.Lock()
-		e.syncInterval = time.Duration(data.SyncIntervalSec) * time.Second
-		e.mu.Unlock()
+	slog.Debug("heartbeat succeeded", slog.Int("sync_interval_sec", data.SyncIntervalSec), slog.Bool("xray_running", xrayRunning))
+	if data.SyncIntervalSec > 0 {
+		e.updateSyncInterval(data.SyncIntervalSec, "heartbeat")
 	}
 }
 
-// ReapplyAllActiveUsers handles Xray crash/restart self-healing (§8.1)
+// ReapplyAllActiveUsers is a backward-compatible wrapper around ReapplyAll (§8.1).
 func (e *Engine) ReapplyAllActiveUsers() {
-	activeUsers := e.store.GetAllActiveUsers()
-	if len(activeUsers) == 0 {
-		return
-	}
+	e.ReapplyAll()
+}
 
-	log.Printf("[INFO] Reapplying %d active users to Xray...", len(activeUsers))
+// ReapplyAll handles Xray crash/restart self-healing across all 4 dimensions.
+func (e *Engine) ReapplyAll() {
+	e.reapplyMu.Lock()
+	defer e.reapplyMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	successCount := 0
-	for _, u := range activeUsers {
-		inboundTag := u.InboundTag
-		if inboundTag == "" {
-			inboundTag = e.endpointMap[u.EndpointID]
-		}
-		if inboundTag == "" {
-			continue
-		}
+	// 1. Reapply Inbounds, Outbounds, Routing rules
+	e.nodeReconciler.ReapplyAll(ctx)
 
-		err := e.xrayMgr.UpsertUser(ctx, inboundTag, u, false)
-		if err != nil {
-			log.Printf("[ERROR] Failed to reapply user %s to inbound %s: %v", maskUser(u.Email), inboundTag, err)
-		} else {
-			successCount++
-		}
-	}
-	log.Printf("[INFO] Finished re-applying users: %d/%d successfully restored", successCount, len(activeUsers))
+	// 2. Reapply Active Users
+	e.userReconciler.ReapplyActiveUsers(ctx)
+}
+
+func (e *Engine) fetchAndApplyNodeConfig(ctx context.Context) {
+	_ = e.nodeReconciler.FetchAndApply(ctx)
 }
 
 func (e *Engine) doSync(ctx context.Context, fullSnapshot bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	var sinceRev *string
-	if !fullSnapshot {
-		lastRev := e.store.GetLastRevision()
-		if lastRev != "" {
-			sinceRev = &lastRev
-		}
+	if !e.syncMu.TryLock() {
+		slog.Debug("sync already in progress, skipping concurrent round", slog.Bool("full_snapshot", fullSnapshot))
+		return
 	}
+	defer e.syncMu.Unlock()
+	e.doSyncLocked(ctx, fullSnapshot)
+}
 
-	// 1. Fetch all items (handling pagination cleanly §5.2)
-	var allItems []model.DeploymentItem
-	var cursor *string
-
-	for {
-		ctxTimeout, cancel := context.WithTimeout(ctx, e.cfg.HTTPTimeout())
-		resp, err := e.noderClient.GetDeployments(ctxTimeout, nil, sinceRev, 500, cursor)
-		cancel()
-
-		if err != nil {
-			log.Printf("[WARN] Failed to pull deployments (full=%v): %v", fullSnapshot, err)
-			return
-		}
-
-		allItems = append(allItems, resp.Items...)
-
-		if !resp.HasMore || resp.NextCursor == nil || *resp.NextCursor == "" {
-			break
-		}
-		cursor = resp.NextCursor
+func (e *Engine) doSyncLocked(ctx context.Context, fullSnapshot bool) {
+	if fullSnapshot {
+		e.fetchAndApplyNodeConfig(ctx)
 	}
+	_, _ = e.userReconciler.SyncDeployments(ctx, fullSnapshot, 0)
+}
 
-	if len(allItems) == 0 && !fullSnapshot {
-		return // No changes
+func (e *Engine) doStateSync(ctx context.Context) {
+	if !e.stateSyncMu.TryLock() {
+		slog.Debug("state sync skipped, another state sync in progress")
+		return
 	}
+	defer e.stateSyncMu.Unlock()
+	e.doStateSyncLocked(ctx)
+}
 
-	// 2. Process items and build report diffs
-	var reportItems []model.DeploymentReportItem
-	seenEmails := make(map[string]bool)
-	maxRevision := e.store.GetLastRevision()
+func (e *Engine) doStateSyncLocked(ctx context.Context) {
+	e.fetchAndApplyNodeConfig(ctx)
 
-	for _, item := range allItems {
-		seenEmails[item.Credential.Email] = true
-		if item.Revision > maxRevision {
-			maxRevision = item.Revision
-		}
-
-		inboundTag := item.Endpoint.InboundTag
-		if inboundTag == "" {
-			inboundTag = e.endpointMap[item.Endpoint.EndpointID]
-		}
-
-		localUser, exists := e.store.GetUser(item.Credential.Email)
-		targetState := ItemToLocalState(&item)
-		if targetState.InboundTag == "" {
-			targetState.InboundTag = inboundTag
-		}
-
-		needApply := false
-		forceRecreate := false
-
-		if !exists {
-			needApply = true
-		} else {
-			// Check if desired_state changed or revision upgraded or credentials changed
-			if localUser.DesiredState != item.DesiredState ||
-				localUser.Revision != item.Revision ||
-				localUser.UUID != targetState.UUID ||
-				localUser.Password != targetState.Password ||
-				localUser.Flow != targetState.Flow {
-				needApply = true
-				if item.DesiredState == "active" {
-					forceRecreate = true
-				}
-			}
-		}
-
-		if !needApply {
-			continue
-		}
-
-		// Apply transition (§6)
-		appliedState, applyErr := e.applyState(ctx, inboundTag, targetState, forceRecreate)
-		targetState.AppliedState = appliedState
-		targetState.AppliedAt = time.Now()
-
-		var errStr *string
-		if applyErr != nil {
-			desensitized := maskError(applyErr.Error())
-			errStr = &desensitized
-			targetState.LastError = desensitized
-		} else {
-			targetState.LastError = ""
-		}
-
-		e.store.SetUser(targetState)
-
-		reportItems = append(reportItems, model.DeploymentReportItem{
-			CredentialID: targetState.CredentialID,
-			EndpointID:   targetState.EndpointID,
-			AppliedState: targetState.AppliedState,
-			Revision:     targetState.Revision,
-			AppliedAt:    targetState.AppliedAt,
-			Error:        errStr,
-			XrayUserKey:  targetState.Email,
+	users := e.store.GetAllUsers()
+	present := make([]model.StateSyncPresentItem, 0, len(users))
+	for _, u := range users {
+		present = append(present, model.StateSyncPresentItem{
+			CredentialID: u.CredentialID,
+			EndpointID:   u.EndpointID,
+			Revision:     u.Revision,
+			AppliedState: u.AppliedState,
+			XrayUserKey:  u.Email,
 		})
 	}
 
-	// 3. Full reconcile cleanup (§8.3)
-	if fullSnapshot {
-		for _, existingUser := range e.store.GetAllUsers() {
-			if !seenEmails[existingUser.Email] && existingUser.AppliedState == "active" {
-				log.Printf("[INFO] Removing orphaned user %s not in full snapshot", maskUser(existingUser.Email))
-				_ = e.xrayMgr.RemoveUser(ctx, existingUser.InboundTag, existingUser.Email)
-				existingUser.AppliedState = "revoked"
-				existingUser.AppliedAt = time.Now()
-				e.store.SetUser(existingUser)
-
-				reportItems = append(reportItems, model.DeploymentReportItem{
-					CredentialID: existingUser.CredentialID,
-					EndpointID:   existingUser.EndpointID,
-					AppliedState: "revoked",
-					Revision:     existingUser.Revision,
-					AppliedAt:    existingUser.AppliedAt,
-					XrayUserKey:  existingUser.Email,
-				})
-			}
-		}
+	req := &model.StateSyncRequest{
+		LastRevision: e.store.GetLastRevision(),
+		Present:      present,
 	}
 
-	// 4. Report results if any changes happened (§5.3)
-	if len(reportItems) > 0 {
-		ctxTimeout, cancel := context.WithTimeout(ctx, e.cfg.HTTPTimeout())
-		reportResp, err := e.noderClient.ReportDeployments(ctxTimeout, reportItems)
-		cancel()
+	ctxTimeout, cancel := context.WithTimeout(ctx, e.cfg.HTTPTimeout())
+	resp, err := e.noderClient.SyncState(ctxTimeout, req)
+	cancel()
 
-		if err != nil {
-			log.Printf("[WARN] Failed to report deployments: %v", err)
-		} else if len(reportResp.Conflicts) > 0 {
-			for _, conflict := range reportResp.Conflicts {
-				log.Printf("[WARN] Conflict received for cred %s: %s (server revision: %s)",
-					conflict.CredentialID, conflict.Reason, conflict.CurrentRevision)
-				// Drop local state to force refresh on next pull
-				for _, u := range e.store.GetAllUsers() {
-					if u.CredentialID == conflict.CredentialID {
-						u.Revision = "0"
-						e.store.SetUser(u)
-					}
-				}
-			}
-		}
-	}
-
-	// Update last revision
-	if maxRevision != "" {
-		e.store.SetLastRevision(maxRevision)
-	}
-
-	// Persist state
-	if err := e.store.Save(); err != nil {
-		log.Printf("[ERROR] Failed to save state file: %v", err)
-	}
-}
-
-func (e *Engine) applyState(ctx context.Context, inboundTag string, u *LocalUserState, forceRecreate bool) (string, error) {
-	switch u.DesiredState {
-	case "active":
-		err := e.xrayMgr.UpsertUser(ctx, inboundTag, u, forceRecreate)
-		if err != nil {
-			log.Printf("[ERROR] Upsert user %s failed: %v", maskUser(u.Email), err)
-			return "failed", err
-		}
-		return "active", nil
-
-	case "disabled":
-		err := e.xrayMgr.RemoveUser(ctx, inboundTag, u.Email)
-		if err != nil {
-			log.Printf("[ERROR] Disable user %s failed: %v", maskUser(u.Email), err)
-			return "failed", err
-		}
-		return "disabled", nil
-
-	case "revoked":
-		err := e.xrayMgr.RemoveUser(ctx, inboundTag, u.Email)
-		if err != nil {
-			log.Printf("[ERROR] Revoke user %s failed: %v", maskUser(u.Email), err)
-			return "failed", err
-		}
-		return "revoked", nil
-
-	default:
-		return "failed", fmt.Errorf("unknown desired_state: %s", u.DesiredState)
-	}
-}
-
-// startTrafficLoop queries Xray stats and reports to Noder with idempotent report_id (§7.1)
-func (e *Engine) startTrafficLoop(ctx context.Context) {
-	ticker := time.NewTicker(time.Duration(e.cfg.Traffic.IntervalSec) * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			e.collectAndReportTraffic(ctx)
-		}
-	}
-}
-
-func (e *Engine) collectAndReportTraffic(ctx context.Context) {
-	stats, err := e.xrayMgr.QueryTraffic(ctx, "user>>>", true)
 	if err != nil {
-		log.Printf("[WARN] Failed to query xray traffic stats: %v", err)
+		if client.IsUnauthorized(err) {
+			slog.Error("state sync unauthorized (401)", slog.Int("present", len(present)), slog.Any("error", err))
+			return
+		}
+		if client.IsConflict(err) {
+			slog.Warn("state sync stale_revision (409), resetting cursor for full refetch",
+				slog.Int("present", len(present)), slog.Any("error", err))
+			e.store.SetLastRevision("")
+			_ = e.store.Save()
+			return
+		}
+		slog.Warn("state sync failed", slog.Int("present", len(present)), slog.Any("error", err))
 		return
 	}
 
-	if len(stats) == 0 {
+	if resp.NextSyncSec != nil && *resp.NextSyncSec > 0 {
+		e.updateSyncInterval(*resp.NextSyncSec, "state_sync")
+	}
+	if !resp.ServerTime.IsZero() {
+		skew := time.Since(resp.ServerTime)
+		slog.Debug("state sync server time",
+			slog.String("server_time", resp.ServerTime.Format(time.RFC3339)),
+			slog.Float64("clock_skew_sec", skew.Seconds()),
+		)
+	}
+
+	if len(resp.Drift) == 0 {
+		slog.Debug("state sync no drift",
+			slog.Int("present", len(present)),
+			slog.String("revision", e.store.GetLastRevision()),
+		)
 		return
 	}
 
-	// Pattern: user>>><email>>>>traffic>>>uplink or downlink
-	trafficMap := make(map[string]*model.TrafficItem) // email -> TrafficItem
+	slog.Warn("state sync drift detected",
+		slog.Int("present", len(present)),
+		slog.Int("drift", len(resp.Drift)),
+		slog.Any("drift_items", driftSummary(resp.Drift)),
+	)
 
-	for statName, val := range stats {
-		parts := strings.Split(statName, ">>>")
-		if len(parts) < 4 || parts[0] != "user" || parts[2] != "traffic" {
-			continue
-		}
-
-		email := parts[1]
-		direction := parts[3]
-
-		item, ok := trafficMap[email]
-		if !ok {
-			u, found := e.store.GetUser(email)
-			if !found {
-				continue
-			}
-			item = &model.TrafficItem{
-				CredentialID: u.CredentialID,
-			}
-			trafficMap[email] = item
-		}
-
-		if direction == "uplink" {
-			item.UplinkBytes += val
-		} else if direction == "downlink" {
-			item.DownlinkBytes += val
-		}
+	extraReports, needFullPull := e.userReconciler.HandleDrift(ctx, resp.Drift)
+	if len(extraReports) > 0 {
+		_ = e.userReconciler.reportChanges(ctx, extraReports)
 	}
-
-	if len(trafficMap) == 0 {
-		return
-	}
-
-	// Group by endpoint_id
-	endpointTraffic := make(map[int64][]model.TrafficItem)
-	for email, item := range trafficMap {
-		if u, found := e.store.GetUser(email); found {
-			endpointTraffic[u.EndpointID] = append(endpointTraffic[u.EndpointID], *item)
-		}
-	}
-
-	for epID, items := range endpointTraffic {
-		req := &model.TrafficReportRequest{
-			ReportID:   uuid.NewString(), // Guaranteed idempotent batch key (§7.1)
-			EndpointID: epID,
-			ObservedAt: time.Now(),
-			Items:      items,
-		}
-
-		ctxTimeout, cancel := context.WithTimeout(ctx, e.cfg.HTTPTimeout())
-		err := e.noderClient.ReportTraffic(ctxTimeout, req)
-		cancel()
-
-		if err != nil {
-			log.Printf("[WARN] Failed to report traffic for endpoint %d: %v", epID, err)
-		}
+	if needFullPull {
+		e.doSyncLocked(ctx, true)
 	}
 }
 
-// Desensitization utilities (§4.4)
-func maskUser(email string) string {
-	parts := strings.Split(email, "@")
-	if len(parts) != 2 {
-		return "***"
+func driftSummary(drift []model.StateSyncDriftItem) []string {
+	out := make([]string, 0, len(drift))
+	for _, d := range drift {
+		out = append(out, d.CredentialID+"|"+d.Reason)
 	}
-	name := parts[0]
-	if len(name) <= 4 {
-		return "***@" + parts[1]
-	}
-	return name[:4] + "***@" + parts[1]
+	return out
 }
 
-func maskError(err string) string {
-	// Redact potential UUIDs or sensitive keys in error strings
-	return strings.ReplaceAll(err, "\n", " ")
+func (e *Engine) doAudit(ctx context.Context) {
+	if !e.auditMu.TryLock() {
+		slog.Debug("audit skipped, another audit in progress")
+		return
+	}
+	defer e.auditMu.Unlock()
+	e.doAuditLocked(ctx)
+}
+
+func (e *Engine) doAuditLocked(ctx context.Context) {
+	e.auditWorker.DoAudit(ctx)
+}
+
+func (e *Engine) doMultiDimAuditLocked(ctx context.Context) {
+	e.auditWorker.DoAudit(ctx)
 }

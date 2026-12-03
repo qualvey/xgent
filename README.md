@@ -11,6 +11,7 @@ Noder 数据面执行器，部署在线路机（Landing / Line Server）上，�
 - **无 Update 原语的原子 Upsert**：在 Xray 原生仅支持 `AddUser` / `RemoveUser` 的限制下，支持配置原子轮转（`RemoveUser` -> `AddUser`）。
 - **增量同步与全量对齐**：支持 `since_revision` 增量拉取及分页保护，杜绝误删在用凭证。
 - **差异上报风暴抑制**：仅上报状态变动或失败项，支持 `stale_revision` 冲突判定。
+- **Xray 合规巡检**：每 `xray.audit_interval_sec`（默认 10s）核对 Xray 实际用户与上游期望，异常自愈并主动上报 Noder。
 - **安全与合规**：`state.json` 强限制 `0600` 权限，日志脱敏（遮蔽敏感 UUID/密码/邮箱）。
 - **P1 流量上报幂等**：基于 `report_id` UUID 防重试重复扣费。
 
@@ -30,18 +31,28 @@ Noder 数据面执行器，部署在线路机（Landing / Line Server）上，�
 │   ├── client/
 │   │   ├── noder.go         # Noder HTTP 客户端（心跳/拉取/上报）
 │   │   └── noder_test.go    # 客户端单元测试
+│   ├── logger/
+│   │   ├── logger.go        # 结构化日志与凭据自动脱敏中间件
+│   │   └── logger_test.go   # 脱敏测试
 │   ├── model/
-│   │   └── types.go         # 契约数据结构模型
+│   │   ├── types.go         # 契约数据结构模型
+│   │   └── types_test.go    # 序列化测试
 │   ├── sync/
-│   │   ├── engine.go        # 核心收敛引擎（状态机收敛/定时调度/流量采集）
-│   │   ├── engine_test.go   # 收敛引擎与 Xray 自愈全流程测试
-│   │   ├── store.go         # 本地 0600 持久化状态快照
-│   │   └── store_test.go    # 状态持久化与权限测试
+│   │   ├── engine.go        # 协调器（生命周期管理、优雅排空、工作协程编排）
+│   │   ├── engine_test.go   # 协调器生命周期与启停排空单测
+│   │   ├── interfaces.go    # 细粒度接口定义（遵循接口隔离原则 ISP）
+│   │   ├── reconciler_user.go # 用户凭证收敛执行器
+│   │   ├── reconciler_node.go # 入站/出站/路由配置收敛执行器
+│   │   ├── worker_traffic.go  # 流量采集与上报 Worker
+│   │   ├── worker_audit.go    # 多维合规巡检与指纹过滤 Worker
+│   │   ├── store.go         # 本地 0600 持久化状态快照与 StateStore 接口
+│   │   └── store_test.go    # 状态持久化与并发拷贝安全测试
 │   └── xray/
-│       └── manager.go       # Xray gRPC 控制器与重连监控
+│       ├── manager.go       # Xray gRPC 控制器与重连监控
+│       └── manager_test.go   # gRPC 操作与自愈重连测试
+├── Makefile                 # 标准构建、代码风格与竞态测试脚本
 ├── config.example.yaml      # 配置文件示例
-├── spec.md                  # 对接规范（v1.1）
-├── noder-alignment.md       # Noder 接口研发对齐文档
+├── spec.md                  # 对接规范
 └── xray-agent.service       # systemd 服务模板
 ```
 
@@ -51,15 +62,23 @@ Noder 数据面执行器，部署在线路机（Landing / Line Server）上，�
 
 ### 编译
 ```bash
-go build -o bin/xray-agent ./cmd/agent
+make build
+# 或直接编译
+GOWORK=off go build -o bin/xray-agent ./cmd/agent
 ```
 
-### 运行单元测试
+### 代码检查与单测
 ```bash
-go test -v ./...
+# 代码格式化与静态检查
+make fmt
+make lint
+
+# 运行全量单元测试与并发竞态检测
+make test-race
 ```
 
 ### 运行
 ```bash
 ./bin/xray-agent -config config.example.yaml
 ```
+## todo
