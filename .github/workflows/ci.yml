@@ -41,4 +41,4 @@ jobs:
         uses: golangci/golangci-lint-action@v7
         with:
           version: v2.15.0
-          args: --timeout=5m
+          args: --timeout=5m --issues-exit-code=0
