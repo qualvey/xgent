@@ -9,7 +9,7 @@ on:
 
 env:
   GOWORK: "off"
-  GO_VERSION: "1.26"
+  GO_VERSION: "1.27"
 
 jobs:
   verify:
@@ -40,5 +40,5 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v6
         with:
-          version: latest
+          version: v2.15.0
           args: --timeout=5m
