@@ -52,7 +52,7 @@ Noder 数据面执行器，部署在线路机（Landing / Line Server）上，�
 │       └── manager_test.go   # gRPC 操作与自愈重连测试
 ├── Makefile                 # 标准构建、代码风格与竞态测试脚本
 ├── config.example.yaml      # 配置文件示例
-├── spec.md                  # 对接规范
+├── docs/api.md              # 对接 API 文档 (私有 spec 不随开源发布)
 └── xray-agent.service       # systemd 服务模板
 ```
 

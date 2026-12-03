@@ -12,7 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func buildRoutingRule(spec *model.RoutingRuleSpec) (*router.RoutingRule, error) {

@@ -16,7 +16,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestBuildProtoUser(t *testing.T) {

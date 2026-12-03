@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"xray-agent/config"
-	"xray-agent/internal/client"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestIsSupportedUserScheme(t *testing.T) {

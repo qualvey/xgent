@@ -3,7 +3,7 @@ package sync
 import (
 	"context"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 // UserOperator defines the minimal Xray operations required for user reconciliation.

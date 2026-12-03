@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"xray-agent/config"
-	"xray-agent/internal/client"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestComputeUserDiff_TableDriven(t *testing.T) {

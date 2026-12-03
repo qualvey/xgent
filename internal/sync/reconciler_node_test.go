@@ -3,7 +3,7 @@ package sync
 import (
 	"testing"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestComputeInboundDiff(t *testing.T) {

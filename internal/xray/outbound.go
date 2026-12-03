@@ -18,7 +18,7 @@ import (
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	"github.com/xtls/xray-core/proxy/socks"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func buildOutboundHandlerConfig(spec *model.OutboundSpec) (*core.OutboundHandlerConfig, error) {

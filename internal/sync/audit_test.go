@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"xray-agent/internal/client"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 // auditReportRecorder 记录 deployments/report 上报

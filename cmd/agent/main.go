@@ -11,12 +11,12 @@ import (
 	"syscall"
 	"time"
 
-	"xray-agent/config"
-	"xray-agent/internal/client"
-	"xray-agent/internal/logger"
-	"xray-agent/internal/model"
-	agentSync "xray-agent/internal/sync"
-	"xray-agent/internal/xray"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/logger"
+	"github.com/qualvey/xgent/internal/model"
+	agentSync "github.com/qualvey/xgent/internal/sync"
+	"github.com/qualvey/xgent/internal/xray"
 )
 
 var (

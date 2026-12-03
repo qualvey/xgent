@@ -1,4 +1,4 @@
-module xray-agent
+module github.com/qualvey/xgent
 
 go 1.26
 

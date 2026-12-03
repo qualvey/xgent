@@ -22,7 +22,7 @@ import (
 	realityTransport "github.com/xtls/xray-core/transport/internet/reality"
 	tlsTransport "github.com/xtls/xray-core/transport/internet/tls"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func buildInboundHandlerConfig(spec *model.InboundSpec) (*core.InboundHandlerConfig, error) {

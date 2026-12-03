@@ -9,9 +9,9 @@ import (
 
 	"github.com/google/uuid"
 
-	"xray-agent/config"
-	"xray-agent/internal/client"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 // TrafficWorker periodically gathers traffic usage from Xray and reports to Noder.

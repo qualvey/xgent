@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"xray-agent/internal/client"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 type multiDimHealthRecorder struct {

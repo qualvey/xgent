@@ -11,7 +11,7 @@ import (
 	"github.com/xtls/xray-core/app/router"
 	routerCmd "github.com/xtls/xray-core/app/router/command"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestManagerRoutingRuleBuilderParsing(t *testing.T) {

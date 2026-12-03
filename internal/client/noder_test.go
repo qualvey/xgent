@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"xray-agent/config"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestNoderClientHeartbeat(t *testing.T) {

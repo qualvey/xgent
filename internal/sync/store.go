@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 type LocalUserState = model.LocalUserState

@@ -12,7 +12,7 @@ import (
 	proxymanCmd "github.com/xtls/xray-core/app/proxyman/command"
 	realityTransport "github.com/xtls/xray-core/transport/internet/reality"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestManagerRealityInboundConfig(t *testing.T) {

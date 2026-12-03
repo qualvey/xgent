@@ -15,8 +15,8 @@ import (
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
 
-	"xray-agent/internal/logger"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/logger"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func buildProtoUser(u *model.LocalUserState) (*protocol.User, error) {

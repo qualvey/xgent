@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 func TestManagerConnectAndProbe(t *testing.T) {

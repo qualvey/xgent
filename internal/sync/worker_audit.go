@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"xray-agent/config"
-	"xray-agent/internal/client"
-	"xray-agent/internal/logger"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/logger"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 // AuditWorker coordinates multidimensional compliance checks and self-healing across inbounds, users, outbounds, and routing.

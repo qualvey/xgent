@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xray-agent/config"
-	"xray-agent/internal/client"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/client"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 // Engine is the central coordinator managing lifecycle, scheduling, and sub-reconcilers.

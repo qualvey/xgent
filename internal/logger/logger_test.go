@@ -7,7 +7,7 @@ import (
 	"log/slog"
 	"testing"
 
-	"xray-agent/config"
+	"github.com/qualvey/xgent/config"
 )
 
 func TestMaskUser(t *testing.T) {

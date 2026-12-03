@@ -16,8 +16,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"xray-agent/config"
-	"xray-agent/internal/model"
+	"github.com/qualvey/xgent/config"
+	"github.com/qualvey/xgent/internal/model"
 )
 
 type NoderClient struct {

@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	"xray-agent/config"
+	"github.com/qualvey/xgent/config"
 )
 
 var (
