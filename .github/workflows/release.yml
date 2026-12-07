@@ -63,6 +63,9 @@ jobs:
           for GOARCH in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -trimpath -ldflags "$LDFLAGS" -o dist/xray-agent-linux-$GOARCH ./cmd/agent
             (cd dist && sha256sum xray-agent-linux-$GOARCH > xray-agent-linux-$GOARCH.sha256)
+            # noder 脚本对齐：tar.gz 包内顶层可执行名为 xray-agent
+            tar -czf dist/xray-agent_linux_${GOARCH}.tar.gz -C dist xray-agent-linux-${GOARCH} --transform='s/.*/xray-agent/'
+            sha256sum dist/xray-agent_linux_${GOARCH}.tar.gz > dist/xray-agent_linux_${GOARCH}.tar.gz.sha256
           done
           ls -lh dist/
           cat dist/*.sha256

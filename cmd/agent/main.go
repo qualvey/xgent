@@ -67,6 +67,17 @@ func main() {
 		slog.String("log_format", cfg.Log.Format),
 	)
 
+	// Supervisor: guarantee xray binary + base config + running process
+	// before any gRPC traffic. Fail-fast so systemd retries.
+	supervisor := xray.NewSupervisor(cfg.Xray)
+	supCtx, supCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	if err := supervisor.Ensure(supCtx); err != nil {
+		supCancel()
+		slog.Error("xray supervisor ensure failed, exiting for systemd retry", slog.Any("error", err))
+		os.Exit(1)
+	}
+	supCancel()
+
 	store, err := agentSync.NewStore(cfg.StateFile)
 	if err != nil {
 		slog.Error("failed to initialize state store", slog.String("state_file", cfg.StateFile), slog.Any("error", err))
@@ -75,6 +86,14 @@ func main() {
 
 	noderClient := client.NewNoderClient(cfg)
 	xrayMgr := xray.NewManager(cfg.Xray.GrpcAddr, cfg.Xray.HealthCheckSec)
+	// gRPC 不通 → 先 restart xray 再触发 ReapplyAll（后台 watcher 内）。
+	xrayMgr.SetRestartFunc(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if err := supervisor.Restart(ctx); err != nil {
+			slog.Warn("supervisor restart xray failed", slog.Any("error", err))
+		}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

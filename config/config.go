@@ -24,6 +24,10 @@ type XrayConfig struct {
 	GrpcAddr         string `yaml:"grpc_addr"`
 	HealthCheckSec   int    `yaml:"health_check_sec"`
 	AuditIntervalSec int    `yaml:"audit_interval_sec"` // 合规巡检周期秒数，默认 10（钳制 5~300）
+	BinPath          string `yaml:"bin_path"`
+	ConfigPath       string `yaml:"config_path"`
+	Version          string `yaml:"version"`
+	AutoInstall      *bool  `yaml:"auto_install"`
 }
 
 type TrafficConfig struct {
@@ -87,7 +91,17 @@ func ReadConfig(path string) (*Config, error) {
 		cfg.Noder.TimeoutSec = 10
 	}
 	if cfg.Xray.GrpcAddr == "" {
-		cfg.Xray.GrpcAddr = "127.0.0.1:10085"
+		cfg.Xray.GrpcAddr = "127.0.0.1:8900"
+	}
+	if cfg.Xray.BinPath == "" {
+		cfg.Xray.BinPath = "/usr/local/bin/xray"
+	}
+	if cfg.Xray.Version == "" {
+		cfg.Xray.Version = "v26.11.9"
+	}
+	if cfg.Xray.AutoInstall == nil {
+		t := true
+		cfg.Xray.AutoInstall = &t
 	}
 	if cfg.Xray.HealthCheckSec <= 0 {
 		cfg.Xray.HealthCheckSec = 5
@@ -145,4 +159,11 @@ func (c *Config) HTTPTimeout() time.Duration {
 
 func (c *Config) AuditInterval() time.Duration {
 	return time.Duration(c.Xray.AuditIntervalSec) * time.Second
+}
+
+func (x XrayConfig) AutoInstallEnabled() bool {
+	if x.AutoInstall == nil {
+		return true
+	}
+	return *x.AutoInstall
 }

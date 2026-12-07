@@ -19,6 +19,10 @@ xray:
   grpc_addr: "127.0.0.1:8900"
   health_check_sec: 5
   audit_interval_sec: 10  # Xray 合规巡检周期秒数：核对 Xray 实际用户与上游期望，默认 10（钳制 5~300）
+  bin_path: "/usr/local/bin/xray"
+  config_path: ""  # 留空按服务管理器自适应：systemd /usr/local/etc/xray/config.json，openrc /etc/xray/config.json
+  version: "v26.11.9"  # 与 noder 计量实测版本对齐，supervisor 按此从 XTLS/Xray-core release 拉取
+  auto_install: true
 
 traffic:
   enabled: true

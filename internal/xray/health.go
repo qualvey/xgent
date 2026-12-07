@@ -143,6 +143,7 @@ func (m *Manager) StartHealthWatcher(ctx context.Context) {
 				slog.Warn("xray health probe detected gRPC disconnection, triggering reconnect",
 					slog.String("grpc_addr", m.grpcAddr),
 				)
+				go m.runRestartFunc()
 			}
 			connectCtx, connectCancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = m.Connect(connectCtx)
@@ -158,6 +159,7 @@ func (m *Manager) StartHealthWatcher(ctx context.Context) {
 					slog.String("grpc_addr", m.grpcAddr),
 					slog.String("state", state.String()),
 				)
+				go m.runRestartFunc()
 			}
 			connectCtx, connectCancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = m.Connect(connectCtx)
@@ -180,6 +182,7 @@ func (m *Manager) StartHealthWatcher(ctx context.Context) {
 					slog.Float64("duration_ms", float64(duration.Microseconds())/1000.0),
 					slog.Any("error", err),
 				)
+				go m.runRestartFunc()
 			}
 			connectCtx, connectCancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = m.Connect(connectCtx)

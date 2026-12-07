@@ -34,6 +34,7 @@ type Manager struct {
 	routerClient  routerCmd.RoutingServiceClient
 
 	onReconnect []func()
+	restartFunc func()
 }
 
 func NewManager(grpcAddr string, healthCheckSec int) *Manager {
@@ -53,6 +54,27 @@ func (m *Manager) RegisterOnReconnect(cb func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onReconnect = append(m.onReconnect, cb)
+}
+
+// SetRestartFunc registers a best-effort restart hook (supervisor.Restart)
+// invoked by the health watcher before reconnect attempts.
+func (m *Manager) SetRestartFunc(fn func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.restartFunc = fn
+}
+
+func (m *Manager) runRestartFunc() {
+	m.mu.RLock()
+	fn := m.restartFunc
+	m.mu.RUnlock()
+	if fn == nil {
+		return
+	}
+	defer func() {
+		_ = recover()
+	}()
+	fn()
 }
 
 func (m *Manager) triggerOnReconnect() {
